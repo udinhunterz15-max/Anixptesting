@@ -2,7 +2,8 @@ const express = require('express');
 const { chromium } = require('playwright');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+// Menggunakan port dari Fly.io (default 8080)
+const PORT = process.env.PORT || 8080;
 
 app.use(express.json());
 
@@ -115,9 +116,9 @@ app.get('/api/anime/list', async (req, res) => {
             total_items: animeList.length,
             data: animeList
         });
-    } catch (error) {
+    } catch (hError) {
         if (browser) await browser.close();
-        res.status(500).json({ status: "error", message: error.message });
+        res.status(500).json({ status: "error", message: hError.message });
     }
 });
 
@@ -164,6 +165,7 @@ app.get('/api/anime/schedule', async (req, res) => {
     }
 });
 
-app.listen(PORT, () => {
+// Wajib menggunakan '0.0.0.0' agar bisa diakses dari proxy eksternal Fly.io
+app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server is running on port ${PORT}`);
 });
