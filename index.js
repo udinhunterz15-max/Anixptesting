@@ -9,17 +9,17 @@ app.use(express.json());
 app.get('/', (req, res) => {
     res.json({ 
         status: "success", 
-        message: "AniXpapi Multi-Source is running successfully!",
+        message: "AniXpapi Samehadaku Source is running successfully!",
         endpoints: [
             "/api/anime/latest",
             "/api/anime/list",
             "/api/anime/schedule",
-            "/api/anime/combined"
+            "/api/anime/popular"
         ]
     });
 });
 
-// 1. Endpoint: Anime Terbaru (Samehadaku) - Diperbaiki untuk menangkap gambar dengan akurat
+// 1. Endpoint: Anime Terbaru (Samehadaku)
 app.get('/api/anime/latest', async (req, res) => {
     let browser;
     try {
@@ -39,7 +39,6 @@ app.get('/api/anime/latest', async (req, res) => {
 
         const latestAnime = await page.evaluate(() => {
             const items = [];
-            // Targetkan kontainer elemen list/article terbaru di Samehadaku
             const elements = document.querySelectorAll('.post-show li, article, .venz li, .excstl li');
             
             elements.forEach(el => {
@@ -52,7 +51,6 @@ app.get('/api/anime/latest', async (req, res) => {
                     const link = aTag.href;
                     const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : '';
                     
-                    // Ambil gambar dengan mengecek berbagai atribut lazy load (src, data-src, data-lazy-src)
                     let image = '';
                     if (imgTag) {
                         image = imgTag.getAttribute('src') || 
@@ -78,7 +76,6 @@ app.get('/api/anime/latest', async (req, res) => {
                 }
             });
 
-            // Fallback jika elemen spesifik tidak tertangkap
             if (items.length === 0) {
                 document.querySelectorAll('a').forEach(aTag => {
                     const text = aTag.innerText ? aTag.innerText.replace(/\s+/g, ' ').trim() : '';
@@ -221,66 +218,64 @@ app.get('/api/anime/schedule', async (req, res) => {
     }
 });
 
-// 4. Endpoint Gabungan Multi-Source (Anime + Donghua / Samehadaku + Anichin)
-async function scrapeSiteGeneric(browser, name, url) {
-    const context = await browser.newContext({
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        viewport: { width: 1280, height: 800 },
-        locale: 'id-ID'
-    });
-    const page = await context.newPage();
-    try {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 });
-        await page.waitForTimeout(3000);
-
-        const pageTitle = await page.title();
-        const items = await page.evaluate(() => {
-            const list = [];
-            document.querySelectorAll('a').forEach(aTag => {
-                const text = aTag.innerText ? aTag.innerText.replace(/\s+/g, ' ').trim() : '';
-                const href = aTag.href || '';
-                
-                if (text && href && text.length > 2) {
-                    const container = aTag.closest('div, article, li, h3') || aTag;
-                    const imgTag = container.querySelector('img');
-                    const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '') : '';
-
-                    list.push({ title: text, link: href, image: image });
-                }
-            });
-            return list;
-        });
-
-        await context.close();
-        return { category: name, source: url, status: "success", page_title: pageTitle, total_items: items.length, data: items };
-    } catch (error) {
-        await context.close();
-        return { category: name, source: url, status: "error", message: error.message, total_items: 0, data: [] };
-    }
-}
-
-app.get('/api/anime/combined', async (req, res) => {
+// 4. Endpoint: Top Popular Anime / Top 10 Minggu Ini (Samehadaku)
+app.get('/api/anime/popular', async (req, res) => {
     let browser;
     try {
         browser = await chromium.launch({ 
             headless: true,
             args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         });
+        const context = await browser.newContext({
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        });
+        const page = await context.newPage();
+        const targetUrl = 'https://v2.samehadaku.how/';
 
-        const targets = [
-            { name: "Anime (Samehadaku)", url: 'https://v2.samehadaku.how/' },
-            { name: "Donghua (Anichin)", url: 'https://anichin.my/' }
-        ];
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-        const results = await Promise.all(targets.map(t => scrapeSiteGenerics = scrapeSiteGeneric(browser, t.name, t.url)));
+        const popularAnime = await page.evaluate(() => {
+            const items = [];
+            document.querySelectorAll('.topten-animesu a.series, a.series').forEach(aTag => {
+                const link = aTag.href || '';
+                
+                const titleTag = aTag.querySelector('.judul');
+                const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag.getAttribute('title') || '');
+                
+                const imgTag = aTag.querySelector('img');
+                let image = '';
+                if (imgTag) {
+                    image = imgTag.getAttribute('src') || 
+                            imgTag.getAttribute('data-src') || 
+                            imgTag.getAttribute('data-lazy-src') || '';
+                }
+
+                const ratingTag = aTag.querySelector('.rating');
+                const rating = ratingTag ? ratingTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                const rankTag = aTag.querySelector('.is-topten');
+                const rank = rankTag ? rankTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                if (title && link && !items.some(i => i.link === link)) {
+                    items.push({
+                        title,
+                        link,
+                        image,
+                        rating,
+                        rank
+                    });
+                }
+            });
+            return items;
+        });
 
         await browser.close();
 
         res.json({
             status: "success",
-            description: "Gabungan Data Multi-Source (Anime & Donghua)",
-            sources_checked: targets.length,
-            results: results
+            source_url: targetUrl,
+            total_items: popularAnime.length,
+            data: popularAnime
         });
     } catch (error) {
         if (browser) await browser.close();
