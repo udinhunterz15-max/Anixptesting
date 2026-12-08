@@ -14,7 +14,8 @@ app.get('/', (req, res) => {
             "/api/anime/latest",
             "/api/anime/list",
             "/api/anime/schedule",
-            "/api/anime/popular"
+            "/api/anime/popular",
+            "/api/anime/detail?url=..."
         ]
     });
 });
@@ -218,7 +219,7 @@ app.get('/api/anime/schedule', async (req, res) => {
     }
 });
 
-// 4. Endpoint: Top Popular Anime / Top 10 Minggu Ini (Samehadaku)
+// 4. Endpoint: Top Popular Anime (Top 10 Minggu Ini)
 app.get('/api/anime/popular', async (req, res) => {
     let browser;
     try {
@@ -276,6 +277,86 @@ app.get('/api/anime/popular', async (req, res) => {
             source_url: targetUrl,
             total_items: popularAnime.length,
             data: popularAnime
+        });
+    } catch (error) {
+        if (browser) await browser.close();
+        res.status(500).json({ status: "error", message: error.message });
+    }
+});
+
+// 5. Endpoint: Detail Anime (Banner, Sinopsis, Genre, Daftar Episode)
+app.get('/api/anime/detail', async (req, res) => {
+    const animeUrl = req.query.url;
+    if (!animeUrl) {
+        return res.status(400).json({ status: "error", message: "Parameter URL anime diperlukan (contoh: /api/anime/detail?url=...)" });
+    }
+
+    let browser;
+    try {
+        browser = await chromium.launch({ 
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+        });
+        const context = await browser.newContext({
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        });
+        const page = await context.newPage();
+        await page.goto(animeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+        const detailData = await page.evaluate(() => {
+            const titleEl = document.querySelector('h1.entry-title, h1');
+            const title = titleEl ? titleEl.innerText.trim() : '';
+
+            const imgEl = document.querySelector('.thumb img, img.object-cover, .entry-content img');
+            let banner = '';
+            if (imgEl) {
+                banner = imgEl.getAttribute('src') || imgEl.getAttribute('data-src') || '';
+            }
+
+            const synopsisEls = document.querySelectorAll('.entry-content p, .desc p');
+            let synopsis = '';
+            synopsisEls.forEach(p => {
+                const text = p.innerText.trim();
+                if (text) synopsis += text + '\n\n';
+            });
+
+            const genres = [];
+            document.querySelectorAll('.genre-info a, .spe span a, a[rel="tag"]').forEach(a => {
+                genres.push(a.innerText.trim());
+            });
+
+            const episodes = [];
+            document.querySelectorAll('div.flex.items-center.gap-3, .episodelist ul li, .lister ul li').forEach(el => {
+                const aTag = el.querySelector('a');
+                const epTitle = aTag ? aTag.innerText.trim() : '';
+                const epLink = aTag ? aTag.href : '';
+                const dateEl = el.querySelector('span.text-[11px], .date');
+                const date = dateEl ? dateEl.innerText.trim() : '';
+
+                if (epLink && !episodes.some(e => e.link === epLink)) {
+                    episodes.push({
+                        title: epTitle,
+                        link: epLink,
+                        date: date
+                    });
+                }
+            });
+
+            return {
+                title,
+                banner,
+                synopsis: synopsis.trim(),
+                genres: [...new Set(genres)],
+                episodes
+            };
+        });
+
+        await browser.close();
+
+        res.json({
+            status: "success",
+            source_url: animeUrl,
+            data: detailData
         });
     } catch (error) {
         if (browser) await browser.close();
