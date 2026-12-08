@@ -306,40 +306,58 @@ app.get('/api/anime/detail', async (req, res) => {
         await page.goto(animeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
         const detailData = await page.evaluate(() => {
-            const titleEl = document.querySelector('h1.entry-title, h1');
-            const title = titleEl ? titleEl.innerText.trim() : '';
+            const cleanText = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
 
-            const imgEl = document.querySelector('.thumb img, img.object-cover, .entry-content img');
+            const titleEl = document.querySelector('h1.entry-title, h1');
+            const title = cleanText(titleEl);
+
+            const imgEl = document.querySelector('.thumb img, .infoanime img, .animposx img, img.object-cover');
             let banner = '';
             if (imgEl) {
-                banner = imgEl.getAttribute('src') || imgEl.getAttribute('data-src') || '';
+                banner = imgEl.getAttribute('src') || imgEl.getAttribute('data-src') || imgEl.getAttribute('data-lazy-src') || '';
             }
 
-            const synopsisEls = document.querySelectorAll('.entry-content p, .desc p');
-            let synopsis = '';
-            synopsisEls.forEach(p => {
-                const text = p.innerText.trim();
-                if (text) synopsis += text + '\n\n';
+            // Sinopsis: ambil paragraf di area sinopsis / deskripsi anime
+            const synopsisCandidates = document.querySelectorAll('.sinopsis p, .desc p, .entry-content p');
+            const synopsisParts = [];
+            synopsisCandidates.forEach(p => {
+                const text = cleanText(p);
+                if (text && text.length > 20 && !synopsisParts.includes(text)) {
+                    synopsisParts.push(text);
+                }
             });
+            const synopsis = synopsisParts.join('\n\n');
 
+            // Genre: batasi ke area genre/info anime agar tidak menyedot tag navigasi/footer
             const genres = [];
-            document.querySelectorAll('.genre-info a, .spe span a, a[rel="tag"]').forEach(a => {
-                genres.push(a.innerText.trim());
+            document.querySelectorAll('.genre-info a, .spe span a, .infoanime .genre a').forEach(a => {
+                const g = cleanText(a);
+                if (g && !genres.includes(g)) {
+                    genres.push(g);
+                }
             });
 
+            // Daftar Episode: cari link episode yang mengarah ke halaman episode
             const episodes = [];
-            document.querySelectorAll('div.flex.items-center.gap-3, .episodelist ul li, .lister ul li').forEach(el => {
-                const aTag = el.querySelector('a');
-                const epTitle = aTag ? aTag.innerText.trim() : '';
-                const epLink = aTag ? aTag.href : '';
-                const dateEl = el.querySelector('span.text-[11px], .date');
-                const date = dateEl ? dateEl.innerText.trim() : '';
+            const epSelectors = '.episodelist ul li, .lister ul li, .episode-list li, ul.episodios li, a[href*="-episode-"]';
+            document.querySelectorAll(epSelectors).forEach(el => {
+                const isAnchor = el.tagName === 'A';
+                const aTag = isAnchor ? el : el.querySelector('a');
+                if (!aTag || !aTag.href) return;
 
-                if (epLink && !episodes.some(e => e.link === epLink)) {
+                const epLink = aTag.href;
+                if (!epLink.includes('-episode-')) return;
+
+                const rowContainer = isAnchor ? (el.closest('li, div.flex, div') || el) : el;
+                const epTitle = cleanText(aTag) || cleanText(rowContainer);
+                const dateEl = rowContainer.querySelector('span.date, .date, span:last-child');
+                const date = dateEl && dateEl !== aTag ? cleanText(dateEl) : '';
+
+                if (epTitle && !episodes.some(e => e.link === epLink)) {
                     episodes.push({
                         title: epTitle,
                         link: epLink,
-                        date: date
+                        date
                     });
                 }
             });
@@ -347,8 +365,8 @@ app.get('/api/anime/detail', async (req, res) => {
             return {
                 title,
                 banner,
-                synopsis: synopsis.trim(),
-                genres: [...new Set(genres)],
+                synopsis,
+                genres,
                 episodes
             };
         });
