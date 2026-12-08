@@ -172,7 +172,7 @@ app.get('/api/anime/list', async (req, res) => {
     }
 });
 
-// 3. Endpoint: Jadwal Rilis
+// 3. Endpoint: Jadwal Rilis (Berdasarkan Inspect .animepost & .ltseps)
 app.get('/api/anime/schedule', async (req, res) => {
     let browser;
     try {
@@ -189,17 +189,19 @@ app.get('/api/anime/schedule', async (req, res) => {
 
         const scheduleData = await page.evaluate(() => {
             const items = [];
-            document.querySelectorAll('article, .spe, .animelist, .schedule-item, .bixbox, .animepost').forEach(el => {
-                const aTag = el.querySelector('h2 a, h3 a, a');
+            document.querySelectorAll('.animepost').forEach(el => {
+                const aTag = el.querySelector('a.series, .animposx > a, a');
                 const imgTag = el.querySelector('img');
-                if (aTag && aTag.href) {
-                    const title = aTag.innerText.replace(/\s+/g, ' ').trim();
-                    const link = aTag.href;
-                    const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '') : '';
-                    
-                    if (title && link && !items.some(i => i.link === link)) {
-                        items.push({ title, link, image });
-                    }
+                const titleTag = el.querySelector('.title h2, .title, h2');
+                const timeTag = el.querySelector('.ltseps');
+
+                const link = aTag ? aTag.href : '';
+                const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag ? aTag.getAttribute('title') : '');
+                const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || '') : '';
+                const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                if (title && link && !items.some(i => i.link === link)) {
+                    items.push({ title, link, image, time });
                 }
             });
             return items;
