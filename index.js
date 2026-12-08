@@ -308,6 +308,23 @@ app.get('/api/anime/detail', async (req, res) => {
         const detailData = await page.evaluate(() => {
             const cleanText = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
 
+            const isSocialOrShare = (text = '', href = '') => {
+                const lowerText = text.toLowerCase();
+                const lowerHref = href.toLowerCase();
+                return (
+                    lowerHref.includes('whatsapp') ||
+                    lowerHref.includes('t.me') ||
+                    lowerHref.includes('telegram') ||
+                    lowerHref.includes('facebook.com') ||
+                    lowerHref.includes('sharer.php') ||
+                    lowerHref.includes('intent/tweet') ||
+                    lowerText === 'whatsapp' ||
+                    lowerText === 'telegram' ||
+                    lowerText === 'facebook' ||
+                    lowerText.includes('share')
+                );
+            };
+
             const titleEl = document.querySelector('h1.entry-title, h1');
             const title = cleanText(titleEl);
 
@@ -318,26 +335,38 @@ app.get('/api/anime/detail', async (req, res) => {
             }
 
             // Sinopsis: ambil paragraf di area sinopsis / deskripsi anime
-            const synopsisCandidates = document.querySelectorAll('.sinopsis p, .desc p, .entry-content p');
+            const synopsisCandidates = document.querySelectorAll('.sinopsis p, .desc p, .entry-content p, .sinopsis, .desc');
             const synopsisParts = [];
-            synopsisCandidates.forEach(p => {
-                const text = cleanText(p);
-                if (text && text.length > 20 && !synopsisParts.includes(text)) {
+            synopsisCandidates.forEach(el => {
+                const text = cleanText(el);
+                if (
+                    text &&
+                    text.length > 25 &&
+                    !isSocialOrShare(text, '') &&
+                    !synopsisParts.some(existing => existing.includes(text) || text.includes(existing))
+                ) {
                     synopsisParts.push(text);
                 }
             });
-            const synopsis = synopsisParts.join('\n\n');
+
+            let synopsis = synopsisParts.join('\n\n');
+            if (!synopsis) {
+                const metaDesc = document.querySelector('meta[name="description"], meta[property="og:description"]');
+                if (metaDesc) {
+                    synopsis = (metaDesc.getAttribute('content') || '').trim();
+                }
+            }
 
             // Genre: batasi ke area genre/info anime agar tidak menyedot tag navigasi/footer
             const genres = [];
             document.querySelectorAll('.genre-info a, .spe span a, .infoanime .genre a').forEach(a => {
                 const g = cleanText(a);
-                if (g && !genres.includes(g)) {
+                if (g && !isSocialOrShare(g, a.href || '') && !genres.includes(g)) {
                     genres.push(g);
                 }
             });
 
-            // Daftar Episode: cari link episode yang mengarah ke halaman episode
+            // Daftar Episode: ambil link episode asli dan buang tombol share (WhatsApp, Telegram, Facebook)
             const episodes = [];
             const epSelectors = '.episodelist ul li, .lister ul li, .episode-list li, ul.episodios li, a[href*="-episode-"]';
             document.querySelectorAll(epSelectors).forEach(el => {
@@ -350,10 +379,13 @@ app.get('/api/anime/detail', async (req, res) => {
 
                 const rowContainer = isAnchor ? (el.closest('li, div.flex, div') || el) : el;
                 const epTitle = cleanText(aTag) || cleanText(rowContainer);
-                const dateEl = rowContainer.querySelector('span.date, .date, span:last-child');
-                const date = dateEl && dateEl !== aTag ? cleanText(dateEl) : '';
 
-                if (epTitle && !episodes.some(e => e.link === epLink)) {
+                if (!epTitle || isSocialOrShare(epTitle, epLink)) return;
+
+                const dateEl = rowContainer.querySelector('span.date, .date, span:last-child');
+                const date = dateEl && dateEl !== aTag && !isSocialOrShare(cleanText(dateEl), '') ? cleanText(dateEl) : '';
+
+                if (!episodes.some(e => e.link === epLink)) {
                     episodes.push({
                         title: epTitle,
                         link: epLink,
@@ -382,8 +414,4 @@ app.get('/api/anime/detail', async (req, res) => {
         if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
-});
-
-app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server is running on port ${PORT}`);
 });
