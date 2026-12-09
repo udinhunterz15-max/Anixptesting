@@ -239,7 +239,7 @@ app.get('/api/anime/list', async (req, res) => {
     }
 });
 
-// 3. Endpoint: Jadwal Rilis
+// 3. Endpoint: Jadwal Rilis (Dengan Label Hari & Jam Tayang)
 app.get('/api/anime/schedule', async (req, res) => {
     try {
         const cacheKey = 'schedule:weekly';
@@ -253,22 +253,77 @@ app.get('/api/anime/schedule', async (req, res) => {
             await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
             return page.evaluate(() => {
+                const dayMap = {
+                    monday: { id: 'monday', label: 'Senin', short: 'Sen' },
+                    tuesday: { id: 'tuesday', label: 'Selasa', short: 'Sel' },
+                    wednesday: { id: 'wednesday', label: 'Rabu', short: 'Rab' },
+                    thursday: { id: 'thursday', label: 'Kamis', short: 'Kam' },
+                    friday: { id: 'friday', label: 'Jumat', short: 'Jum' },
+                    saturday: { id: 'saturday', label: 'Sabtu', short: 'Sab' },
+                    sunday: { id: 'sunday', label: 'Minggu', short: 'Min' }
+                };
+
                 const items = [];
-                document.querySelectorAll('.animepost').forEach(el => {
-                    const aTag = el.querySelector('a.series, .animposx > a, a');
-                    const imgTag = el.querySelector('img');
-                    const titleTag = el.querySelector('.title h2, .title, h2');
-                    const timeTag = el.querySelector('.ltseps');
+                const dayContainers = document.querySelectorAll('[x-show*="activeDay"]');
 
-                    const link = aTag ? aTag.href : '';
-                    const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag ? aTag.getAttribute('title') : '');
-                    const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || '') : '';
-                    const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
+                const extractItemsFromContainer = (container, dayInfo) => {
+                    container.querySelectorAll('.animepost').forEach(el => {
+                        const aTag = el.querySelector('a.series, .animposx > a, a');
+                        const imgTag = el.querySelector('img');
+                        const titleTag = el.querySelector('.title h2, .title, h2');
+                        const timeTag = el.querySelector('.ltseps');
 
-                    if (title && link && !items.some(i => i.link === link)) {
-                        items.push({ title, link, image, time });
-                    }
-                });
+                        const link = aTag ? aTag.href : '';
+                        const title = titleTag
+                            ? titleTag.innerText.replace(/\s+/g, ' ').trim()
+                            : (aTag ? (aTag.getAttribute('title') || '').replace(/\s+/g, ' ').trim() : '');
+                        const image = imgTag
+                            ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '')
+                            : '';
+                        const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                        const uniqueKey = `${dayInfo ? dayInfo.id : 'unknown'}|${link}`;
+                        if (title && link && !items.some(i => `${i.day_id}|${i.link}` === uniqueKey)) {
+                            items.push({
+                                title,
+                                link,
+                                image,
+                                time,
+                                day: dayInfo ? dayInfo.label : '',
+                                day_id: dayInfo ? dayInfo.id : '',
+                                day_short: dayInfo ? dayInfo.short : ''
+                            });
+                        }
+                    });
+                };
+
+                if (dayContainers.length > 0) {
+                    dayContainers.forEach(container => {
+                        const xShow = (container.getAttribute('x-show') || '').toLowerCase();
+                        const matchedKey = Object.keys(dayMap).find(k => xShow.includes(`'${k}'`) || xShow.includes(`"${k}"`) || xShow.includes(k));
+                        extractItemsFromContainer(container, matchedKey ? dayMap[matchedKey] : null);
+                    });
+                }
+
+                // Fallback jika struktur x-show tidak ditemukan
+                if (items.length === 0) {
+                    document.querySelectorAll('.animepost').forEach(el => {
+                        const aTag = el.querySelector('a.series, .animposx > a, a');
+                        const imgTag = el.querySelector('img');
+                        const titleTag = el.querySelector('.title h2, .title, h2');
+                        const timeTag = el.querySelector('.ltseps');
+
+                        const link = aTag ? aTag.href : '';
+                        const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag ? aTag.getAttribute('title') : '');
+                        const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || '') : '';
+                        const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                        if (title && link && !items.some(i => i.link === link)) {
+                            items.push({ title, link, image, time, day: '', day_id: '', day_short: '' });
+                        }
+                    });
+                }
+
                 return items;
             });
         });
