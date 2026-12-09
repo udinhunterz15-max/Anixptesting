@@ -6,9 +6,89 @@ const PORT = process.env.PORT || 8080;
 
 app.use(express.json());
 
+// --- Memory Cache Singkat (TTL dalam milidetik) ---
+const cacheStore = new Map();
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
+
+function getCache(key) {
+    const entry = cacheStore.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+        cacheStore.delete(key);
+        return null;
+    }
+    return entry.data;
+}
+
+function setCache(key, data, ttlMs = CACHE_TTL_MS) {
+    cacheStore.set(key, {
+        data,
+        expiresAt: Date.now() + ttlMs
+    });
+}
+
+// --- Reuse Single Chromium Instance ---
+let sharedBrowser = null;
+let browserLaunchingPromise = null;
+
+async function getBrowser() {
+    if (sharedBrowser && sharedBrowser.isConnected()) {
+        return sharedBrowser;
+    }
+    if (browserLaunchingPromise) {
+        return browserLaunchingPromise;
+    }
+
+    browserLaunchingPromise = chromium.launch({
+        headless: true,
+        args: [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage',
+            '--disable-gpu',
+            '--no-zygote'
+        ]
+    }).then((browser) => {
+        sharedBrowser = browser;
+        browserLaunchingPromise = null;
+        browser.on('disconnected', () => {
+            sharedBrowser = null;
+        });
+        return browser;
+    }).catch((err) => {
+        browserLaunchingPromise = null;
+        throw err;
+    });
+
+    return browserLaunchingPromise;
+}
+
+async function withPage(fn) {
+    const browser = await getBrowser();
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(25000);
+
+    await page.route('**/*', (route) => {
+        const type = route.request().resourceType();
+        if (type === 'image' || type === 'media' || type === 'font') {
+            return route.abort();
+        }
+        return route.continue();
+    });
+
+    try {
+        return await fn(page);
+    } finally {
+        await context.close().catch(() => {});
+    }
+}
+
 app.get('/', (req, res) => {
-    res.json({ 
-        status: "success", 
+    res.json({
+        status: "success",
         message: "AniXpapi Samehadaku Source is running successfully!",
         endpoints: [
             "/api/anime/latest",
@@ -22,266 +102,241 @@ app.get('/', (req, res) => {
 
 // 1. Endpoint: Anime Terbaru (Samehadaku)
 app.get('/api/anime/latest', async (req, res) => {
-    let browser;
     try {
-        browser = await chromium.launch({ 
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-        });
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-        });
-        const page = await context.newPage();
-        
         const pageNum = req.query.page || 1;
-        const targetUrl = pageNum > 1 ? `https://v2.samehadaku.how/anime-terbaru/page/${pageNum}/` : 'https://v2.samehadaku.how/anime-terbaru/';
+        const cacheKey = `latest:${pageNum}`;
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
 
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const targetUrl = pageNum > 1
+            ? `https://v2.samehadaku.how/anime-terbaru/page/${pageNum}/`
+            : 'https://v2.samehadaku.how/anime-terbaru/';
 
-        const latestAnime = await page.evaluate(() => {
-            const items = [];
-            const elements = document.querySelectorAll('.post-show li, article, .venz li, .excstl li');
-            
-            elements.forEach(el => {
-                const aTag = el.querySelector('h2 a, h3 a, .thumb a, a');
-                const titleTag = el.querySelector('h2 a, h3 a, .entry-title a, .title a') || aTag;
-                const imgTag = el.querySelector('img');
-                const epTag = el.querySelector('.epx, .tinfo span, span, .episode');
-                
-                if (aTag && aTag.href) {
-                    const link = aTag.href;
-                    const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : '';
-                    
-                    let image = '';
-                    if (imgTag) {
-                        image = imgTag.getAttribute('src') || 
-                                imgTag.getAttribute('data-src') || 
-                                imgTag.getAttribute('data-lazy-src') || 
-                                imgTag.getAttribute('srcset') || '';
-                        
-                        if (image && image.includes(',')) {
-                            image = image.split(',')[0].trim().split(' ')[0];
-                        }
-                    }
-                    
-                    const episode = epTag ? epTag.innerText.replace(/\s+/g, ' ').trim() : '';
+        const latestAnime = await withPage(async (page) => {
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-                    if (title && link && !items.some(i => i.link === link)) {
-                        items.push({ 
-                            title, 
-                            episode,
-                            link,
-                            image 
-                        });
-                    }
-                }
-            });
+            return page.evaluate(() => {
+                const items = [];
+                const elements = document.querySelectorAll('.post-show li, article, .venz li, .excstl li');
 
-            if (items.length === 0) {
-                document.querySelectorAll('a').forEach(aTag => {
-                    const text = aTag.innerText ? aTag.innerText.replace(/\s+/g, ' ').trim() : '';
-                    const href = aTag.href || '';
-                    
-                    const isValid = href.includes('/anime/') && 
-                                    !href.includes('/genre/') && 
-                                    !href.includes('/anime-terbaru') &&
-                                    text.length > 2;
+                elements.forEach(el => {
+                    const aTag = el.querySelector('h2 a, h3 a, .thumb a, a');
+                    const titleTag = el.querySelector('h2 a, h3 a, .entry-title a, .title a') || aTag;
+                    const imgTag = el.querySelector('img');
+                    const epTag = el.querySelector('.epx, .tinfo span, span, .episode');
 
-                    if (text && href && isValid) {
-                        const container = aTag.closest('article, div, li') || aTag;
-                        const imgTag = container.querySelector('img');
+                    if (aTag && aTag.href) {
+                        const link = aTag.href;
+                        const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
                         let image = '';
                         if (imgTag) {
-                            image = imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '';
+                            image = imgTag.getAttribute('src') ||
+                                imgTag.getAttribute('data-src') ||
+                                imgTag.getAttribute('data-lazy-src') ||
+                                imgTag.getAttribute('srcset') || '';
+
+                            if (image && image.includes(',')) {
+                                image = image.split(',')[0].trim().split(' ')[0];
+                            }
                         }
-                        const epTag = container.querySelector('.epx, .tinfo span, span');
+
                         const episode = epTag ? epTag.innerText.replace(/\s+/g, ' ').trim() : '';
 
-                        if (!items.some(i => i.link === href)) {
-                            items.push({ 
-                                title: text, 
-                                episode: episode,
-                                link: href,
-                                image: image
-                            });
+                        if (title && link && !items.some(i => i.link === link)) {
+                            items.push({ title, episode, link, image });
                         }
                     }
                 });
-            }
 
-            return items;
+                if (items.length === 0) {
+                    document.querySelectorAll('a').forEach(aTag => {
+                        const text = aTag.innerText ? aTag.innerText.replace(/\s+/g, ' ').trim() : '';
+                        const href = aTag.href || '';
+
+                        const isValid = href.includes('/anime/') &&
+                            !href.includes('/genre/') &&
+                            !href.includes('/anime-terbaru') &&
+                            text.length > 2;
+
+                        if (text && href && isValid) {
+                            const container = aTag.closest('article, div, li') || aTag;
+                            const imgTag = container.querySelector('img');
+                            let image = '';
+                            if (imgTag) {
+                                image = imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '';
+                            }
+                            const epTag = container.querySelector('.epx, .tinfo span, span');
+                            const episode = epTag ? epTag.innerText.replace(/\s+/g, ' ').trim() : '';
+
+                            if (!items.some(i => i.link === href)) {
+                                items.push({ title: text, episode, link: href, image });
+                            }
+                        }
+                    });
+                }
+
+                return items;
+            });
         });
 
-        await browser.close();
-
-        res.json({
+        const payload = {
             status: "success",
             source_url: targetUrl,
             total_items: latestAnime.length,
             data: latestAnime
-        });
+        };
+        setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
     } catch (error) {
-        if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
 });
 
 // 2. Endpoint: Daftar Anime
 app.get('/api/anime/list', async (req, res) => {
-    let browser;
     try {
-        browser = await chromium.launch({ 
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-        });
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-        });
-        const page = await context.newPage();
+        const cacheKey = 'list:all';
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
+
         const targetUrl = 'https://v2.samehadaku.how/daftar-anime-2/';
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const animeList = await withPage(async (page) => {
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-        const animeList = await page.evaluate(() => {
-            const items = [];
-            document.querySelectorAll('.anime-list li, .relat li, .lister li, .venz li, article, li').forEach(el => {
-                const aTag = el.querySelector('a');
-                const imgTag = el.querySelector('img');
-                if (aTag && aTag.href && aTag.href.includes('/anime/')) {
-                    const title = aTag.innerText.replace(/\s+/g, ' ').trim();
-                    const link = aTag.href;
-                    const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '') : '';
-                    if (title && link && !items.some(i => i.link === link)) {
-                        items.push({ title, link, image });
+            return page.evaluate(() => {
+                const items = [];
+                document.querySelectorAll('.anime-list li, .relat li, .lister li, .venz li, article, li').forEach(el => {
+                    const aTag = el.querySelector('a');
+                    const imgTag = el.querySelector('img');
+                    if (aTag && aTag.href && aTag.href.includes('/anime/')) {
+                        const title = aTag.innerText.replace(/\s+/g, ' ').trim();
+                        const link = aTag.href;
+                        const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '') : '';
+                        if (title && link && !items.some(i => i.link === link)) {
+                            items.push({ title, link, image });
+                        }
                     }
-                }
+                });
+                return items;
             });
-            return items;
         });
 
-        await browser.close();
-
-        res.json({
+        const payload = {
             status: "success",
             source_url: targetUrl,
             total_items: animeList.length,
             data: animeList
-        });
+        };
+        setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
     } catch (error) {
-        if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
 });
 
-// 3. Endpoint: Jadwal Rilis (Berdasarkan Inspect .animepost & .ltseps)
+// 3. Endpoint: Jadwal Rilis
 app.get('/api/anime/schedule', async (req, res) => {
-    let browser;
     try {
-        browser = await chromium.launch({ 
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-        });
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-        });
-        const page = await context.newPage();
+        const cacheKey = 'schedule:weekly';
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
+
         const targetUrl = 'https://v2.samehadaku.how/jadwal-rilis/';
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const scheduleData = await withPage(async (page) => {
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-        const scheduleData = await page.evaluate(() => {
-            const items = [];
-            document.querySelectorAll('.animepost').forEach(el => {
-                const aTag = el.querySelector('a.series, .animposx > a, a');
-                const imgTag = el.querySelector('img');
-                const titleTag = el.querySelector('.title h2, .title, h2');
-                const timeTag = el.querySelector('.ltseps');
+            return page.evaluate(() => {
+                const items = [];
+                document.querySelectorAll('.animepost').forEach(el => {
+                    const aTag = el.querySelector('a.series, .animposx > a, a');
+                    const imgTag = el.querySelector('img');
+                    const titleTag = el.querySelector('.title h2, .title, h2');
+                    const timeTag = el.querySelector('.ltseps');
 
-                const link = aTag ? aTag.href : '';
-                const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag ? aTag.getAttribute('title') : '');
-                const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || '') : '';
-                const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
+                    const link = aTag ? aTag.href : '';
+                    const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag ? aTag.getAttribute('title') : '');
+                    const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || '') : '';
+                    const time = timeTag ? timeTag.innerText.replace(/\s+/g, ' ').trim() : '';
 
-                if (title && link && !items.some(i => i.link === link)) {
-                    items.push({ title, link, image, time });
-                }
+                    if (title && link && !items.some(i => i.link === link)) {
+                        items.push({ title, link, image, time });
+                    }
+                });
+                return items;
             });
-            return items;
         });
 
-        await browser.close();
-
-        res.json({
+        const payload = {
             status: "success",
             source_url: targetUrl,
             total_items: scheduleData.length,
             data: scheduleData
-        });
+        };
+        setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
     } catch (error) {
-        if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
 });
 
 // 4. Endpoint: Top Popular Anime (Top 10 Minggu Ini)
 app.get('/api/anime/popular', async (req, res) => {
-    let browser;
     try {
-        browser = await chromium.launch({ 
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-        });
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-        });
-        const page = await context.newPage();
+        const cacheKey = 'popular:weekly';
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
+
         const targetUrl = 'https://v2.samehadaku.how/';
+        const popularAnime = await withPage(async (page) => {
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            return page.evaluate(() => {
+                const items = [];
+                document.querySelectorAll('.topten-animesu a.series, a.series').forEach(aTag => {
+                    const link = aTag.href || '';
+                    const titleTag = aTag.querySelector('.judul');
+                    const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag.getAttribute('title') || '');
 
-        const popularAnime = await page.evaluate(() => {
-            const items = [];
-            document.querySelectorAll('.topten-animesu a.series, a.series').forEach(aTag => {
-                const link = aTag.href || '';
-                
-                const titleTag = aTag.querySelector('.judul');
-                const title = titleTag ? titleTag.innerText.replace(/\s+/g, ' ').trim() : (aTag.getAttribute('title') || '');
-                
-                const imgTag = aTag.querySelector('img');
-                let image = '';
-                if (imgTag) {
-                    image = imgTag.getAttribute('src') || 
-                            imgTag.getAttribute('data-src') || 
+                    const imgTag = aTag.querySelector('img');
+                    let image = '';
+                    if (imgTag) {
+                        image = imgTag.getAttribute('src') ||
+                            imgTag.getAttribute('data-src') ||
                             imgTag.getAttribute('data-lazy-src') || '';
-                }
+                    }
 
-                const ratingTag = aTag.querySelector('.rating');
-                const rating = ratingTag ? ratingTag.innerText.replace(/\s+/g, ' ').trim() : '';
+                    const ratingTag = aTag.querySelector('.rating');
+                    const rating = ratingTag ? ratingTag.innerText.replace(/\s+/g, ' ').trim() : '';
 
-                const rankTag = aTag.querySelector('.is-topten');
-                const rank = rankTag ? rankTag.innerText.replace(/\s+/g, ' ').trim() : '';
+                    const rankTag = aTag.querySelector('.is-topten');
+                    const rank = rankTag ? rankTag.innerText.replace(/\s+/g, ' ').trim() : '';
 
-                if (title && link && !items.some(i => i.link === link)) {
-                    items.push({
-                        title,
-                        link,
-                        image,
-                        rating,
-                        rank
-                    });
-                }
+                    if (title && link && !items.some(i => i.link === link)) {
+                        items.push({ title, link, image, rating, rank });
+                    }
+                });
+                return items;
             });
-            return items;
         });
 
-        await browser.close();
-
-        res.json({
+        const payload = {
             status: "success",
             source_url: targetUrl,
             total_items: popularAnime.length,
             data: popularAnime
-        });
+        };
+        setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
     } catch (error) {
-        if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
 });
@@ -290,128 +345,133 @@ app.get('/api/anime/popular', async (req, res) => {
 app.get('/api/anime/detail', async (req, res) => {
     const animeUrl = req.query.url;
     if (!animeUrl) {
-        return res.status(400).json({ status: "error", message: "Parameter URL anime diperlukan (contoh: /api/anime/detail?url=...)" });
+        return res.status(400).json({
+            status: "error",
+            message: "Parameter URL anime diperlukan (contoh: /api/anime/detail?url=...)"
+        });
     }
 
-    let browser;
     try {
-        browser = await chromium.launch({ 
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-        });
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-        });
-        const page = await context.newPage();
-        await page.goto(animeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const cacheKey = `detail:${animeUrl}`;
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
 
-        const detailData = await page.evaluate(() => {
-            const cleanText = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
+        const detailData = await withPage(async (page) => {
+            await page.goto(animeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-            const isSocialOrShare = (text = '', href = '') => {
-                const lowerText = text.toLowerCase();
-                const lowerHref = href.toLowerCase();
-                return (
-                    lowerHref.includes('whatsapp') ||
-                    lowerHref.includes('t.me') ||
-                    lowerHref.includes('telegram') ||
-                    lowerHref.includes('facebook.com') ||
-                    lowerHref.includes('sharer.php') ||
-                    lowerHref.includes('intent/tweet') ||
-                    lowerText === 'whatsapp' ||
-                    lowerText === 'telegram' ||
-                    lowerText === 'facebook' ||
-                    lowerText.includes('share')
-                );
-            };
+            return page.evaluate(() => {
+                const cleanText = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
 
-            const titleEl = document.querySelector('h1.entry-title, h1');
-            const title = cleanText(titleEl);
+                const isSocialOrShare = (text = '', href = '') => {
+                    const lowerText = text.toLowerCase();
+                    const lowerHref = href.toLowerCase();
+                    return (
+                        lowerHref.includes('whatsapp') ||
+                        lowerHref.includes('t.me') ||
+                        lowerHref.includes('telegram') ||
+                        lowerHref.includes('facebook.com') ||
+                        lowerHref.includes('sharer.php') ||
+                        lowerHref.includes('intent/tweet') ||
+                        lowerText === 'whatsapp' ||
+                        lowerText === 'telegram' ||
+                        lowerText === 'facebook' ||
+                        lowerText.includes('share')
+                    );
+                };
 
-            const imgEl = document.querySelector('.thumb img, .infoanime img, .animposx img, img.object-cover');
-            let banner = '';
-            if (imgEl) {
-                banner = imgEl.getAttribute('src') || imgEl.getAttribute('data-src') || imgEl.getAttribute('data-lazy-src') || '';
-            }
+                const titleEl = document.querySelector('h1.entry-title, h1');
+                const title = cleanText(titleEl);
 
-            // Sinopsis: ambil paragraf di area sinopsis / deskripsi anime
-            const synopsisCandidates = document.querySelectorAll('.sinopsis p, .desc p, .entry-content p, .sinopsis, .desc');
-            const synopsisParts = [];
-            synopsisCandidates.forEach(el => {
-                const text = cleanText(el);
-                if (
-                    text &&
-                    text.length > 25 &&
-                    !isSocialOrShare(text, '') &&
-                    !synopsisParts.some(existing => existing.includes(text) || text.includes(existing))
-                ) {
-                    synopsisParts.push(text);
+                const imgEl = document.querySelector('.thumb img, .infoanime img, .animposx img, img.object-cover');
+                let banner = '';
+                if (imgEl) {
+                    banner = imgEl.getAttribute('src') || imgEl.getAttribute('data-src') || imgEl.getAttribute('data-lazy-src') || '';
                 }
+
+                // Sinopsis: ambil paragraf di area sinopsis / deskripsi anime
+                const synopsisCandidates = document.querySelectorAll('.sinopsis p, .desc p, .entry-content p, .sinopsis, .desc');
+                const synopsisParts = [];
+                synopsisCandidates.forEach(el => {
+                    const text = cleanText(el);
+                    if (
+                        text &&
+                        text.length > 25 &&
+                        !isSocialOrShare(text, '') &&
+                        !synopsisParts.some(existing => existing.includes(text) || text.includes(existing))
+                    ) {
+                        synopsisParts.push(text);
+                    }
+                });
+
+                let synopsis = synopsisParts.join('\n\n');
+                if (!synopsis) {
+                    const metaDesc = document.querySelector('meta[name="description"], meta[property="og:description"]');
+                    if (metaDesc) {
+                        synopsis = (metaDesc.getAttribute('content') || '').trim();
+                    }
+                }
+
+                // Genre: batasi ke area genre/info anime agar tidak menyedot tag navigasi/footer
+                const genres = [];
+                document.querySelectorAll('.genre-info a, .spe span a, .infoanime .genre a').forEach(a => {
+                    const g = cleanText(a);
+                    if (g && !isSocialOrShare(g, a.href || '') && !genres.includes(g)) {
+                        genres.push(g);
+                    }
+                });
+
+                // Daftar Episode: ambil link episode asli dan buang tombol share (WhatsApp, Telegram, Facebook)
+                const episodes = [];
+                const epSelectors = '.episodelist ul li, .lister ul li, .episode-list li, ul.episodios li, a[href*="-episode-"]';
+                document.querySelectorAll(epSelectors).forEach(el => {
+                    const isAnchor = el.tagName === 'A';
+                    const aTag = isAnchor ? el : el.querySelector('a');
+                    if (!aTag || !aTag.href) return;
+
+                    const epLink = aTag.href;
+                    if (!epLink.includes('-episode-')) return;
+
+                    const rowContainer = isAnchor ? (el.closest('li, div.flex, div') || el) : el;
+                    const epTitle = cleanText(aTag) || cleanText(rowContainer);
+
+                    if (!epTitle || isSocialOrShare(epTitle, epLink)) return;
+
+                    const dateEl = rowContainer.querySelector('span.date, .date, span:last-child');
+                    const date = dateEl && dateEl !== aTag && !isSocialOrShare(cleanText(dateEl), '') ? cleanText(dateEl) : '';
+
+                    if (!episodes.some(e => e.link === epLink)) {
+                        episodes.push({
+                            title: epTitle,
+                            link: epLink,
+                            date
+                        });
+                    }
+                });
+
+                return {
+                    title,
+                    banner,
+                    synopsis,
+                    genres,
+                    episodes
+                };
             });
-
-            let synopsis = synopsisParts.join('\n\n');
-            if (!synopsis) {
-                const metaDesc = document.querySelector('meta[name="description"], meta[property="og:description"]');
-                if (metaDesc) {
-                    synopsis = (metaDesc.getAttribute('content') || '').trim();
-                }
-            }
-
-            // Genre: batasi ke area genre/info anime agar tidak menyedot tag navigasi/footer
-            const genres = [];
-            document.querySelectorAll('.genre-info a, .spe span a, .infoanime .genre a').forEach(a => {
-                const g = cleanText(a);
-                if (g && !isSocialOrShare(g, a.href || '') && !genres.includes(g)) {
-                    genres.push(g);
-                }
-            });
-
-            // Daftar Episode: ambil link episode asli dan buang tombol share (WhatsApp, Telegram, Facebook)
-            const episodes = [];
-            const epSelectors = '.episodelist ul li, .lister ul li, .episode-list li, ul.episodios li, a[href*="-episode-"]';
-            document.querySelectorAll(epSelectors).forEach(el => {
-                const isAnchor = el.tagName === 'A';
-                const aTag = isAnchor ? el : el.querySelector('a');
-                if (!aTag || !aTag.href) return;
-
-                const epLink = aTag.href;
-                if (!epLink.includes('-episode-')) return;
-
-                const rowContainer = isAnchor ? (el.closest('li, div.flex, div') || el) : el;
-                const epTitle = cleanText(aTag) || cleanText(rowContainer);
-
-                if (!epTitle || isSocialOrShare(epTitle, epLink)) return;
-
-                const dateEl = rowContainer.querySelector('span.date, .date, span:last-child');
-                const date = dateEl && dateEl !== aTag && !isSocialOrShare(cleanText(dateEl), '') ? cleanText(dateEl) : '';
-
-                if (!episodes.some(e => e.link === epLink)) {
-                    episodes.push({
-                        title: epTitle,
-                        link: epLink,
-                        date
-                    });
-                }
-            });
-
-            return {
-                title,
-                banner,
-                synopsis,
-                genres,
-                episodes
-            };
         });
 
-        await browser.close();
-
-        res.json({
+        const payload = {
             status: "success",
             source_url: animeUrl,
             data: detailData
-        });
+        };
+        setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
     } catch (error) {
-        if (browser) await browser.close();
         res.status(500).json({ status: "error", message: error.message });
     }
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server is running on port ${PORT}`);
 });
