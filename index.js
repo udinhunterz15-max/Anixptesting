@@ -195,39 +195,79 @@ app.get('/api/anime/latest', async (req, res) => {
     }
 });
 
-// 2. Endpoint: Daftar Anime
+// 2. Endpoint: Daftar Anime (Dengan Pagination Page 1..27, Tipe, Skor, & Genre)
 app.get('/api/anime/list', async (req, res) => {
     try {
-        const cacheKey = 'list:all';
+        const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const cacheKey = `list:page:${pageNum}`;
         const cached = getCache(cacheKey);
         if (cached) {
             return res.json({ ...cached, cached: true });
         }
 
-        const targetUrl = 'https://v2.samehadaku.how/daftar-anime-2/';
+        const targetUrl = pageNum > 1
+            ? `https://v2.samehadaku.how/daftar-anime-2/page/${pageNum}/`
+            : 'https://v2.samehadaku.how/daftar-anime-2/';
+
         const animeList = await withPage(async (page) => {
             await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
             return page.evaluate(() => {
+                const clean = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
                 const items = [];
-                document.querySelectorAll('.anime-list li, .relat li, .lister li, .venz li, article, li').forEach(el => {
-                    const aTag = el.querySelector('a');
-                    const imgTag = el.querySelector('img');
-                    if (aTag && aTag.href && aTag.href.includes('/anime/')) {
-                        const title = aTag.innerText.replace(/\s+/g, ' ').trim();
-                        const link = aTag.href;
-                        const image = imgTag ? (imgTag.getAttribute('src') || imgTag.getAttribute('data-src') || imgTag.getAttribute('data-lazy-src') || '') : '';
-                        if (title && link && !items.some(i => i.link === link)) {
-                            items.push({ title, link, image });
+
+                document.querySelectorAll('.anime-grid article.animepost, .relat article.animepost, article.animepost').forEach(el => {
+                    const aTag = el.querySelector('.animposx > a.armasa, .animposx > a, a');
+                    const link = aTag ? aTag.href : '';
+                    if (!link || !link.includes('/anime/')) return;
+
+                    const titleEl = el.querySelector('.data .title h2, .stooltip .title h4, h2, h4');
+                    const title = clean(titleEl) || (aTag ? (aTag.getAttribute('title') || '').replace(/\s+/g, ' ').trim() : '');
+
+                    const imgTag = el.querySelector('.animposx img, img');
+                    let image = '';
+                    if (imgTag) {
+                        image = imgTag.getAttribute('src') ||
+                            imgTag.getAttribute('data-src') ||
+                            imgTag.getAttribute('data-lazy-src') || '';
+                    }
+
+                    const typeEl = el.querySelector('.animposx .type, .stooltip .type-badge, .data .type');
+                    const type = clean(typeEl);
+
+                    const scoreEl = el.querySelector('.animposx .score, .stooltip .skor');
+                    const score = clean(scoreEl);
+
+                    const genres = [];
+                    el.querySelectorAll('.stooltip .genres a, .genres a').forEach(gEl => {
+                        const gText = clean(gEl);
+                        if (gText && !genres.includes(gText)) {
+                            genres.push(gText);
                         }
+                    });
+
+                    if (title && link && !items.some(i => i.link === link)) {
+                        items.push({
+                            title,
+                            link,
+                            image,
+                            type,
+                            score,
+                            genres
+                        });
                     }
                 });
+
                 return items;
             });
         });
 
+        const totalPages = 27;
         const payload = {
             status: "success",
+            page: pageNum,
+            total_pages: totalPages,
+            has_next_page: pageNum < totalPages && animeList.length > 0,
             source_url: targetUrl,
             total_items: animeList.length,
             data: animeList
