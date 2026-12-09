@@ -8,7 +8,8 @@ app.use(express.json());
 
 // --- Memory Cache Singkat (TTL dalam milidetik) ---
 const cacheStore = new Map();
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit (default)
+const EPISODE_CACHE_TTL_MS = 3 * 60 * 1000; // 3 menit untuk data episode
 
 function getCache(key) {
     const entry = cacheStore.get(key);
@@ -95,7 +96,8 @@ app.get('/', (req, res) => {
             "/api/anime/list",
             "/api/anime/schedule",
             "/api/anime/popular",
-            "/api/anime/detail?url=..."
+            "/api/anime/detail?url=...",
+            "/api/anime/episode?url=..."
         ]
     });
 });
@@ -561,6 +563,121 @@ app.get('/api/anime/detail', async (req, res) => {
             data: detailData
         };
         setCache(cacheKey, payload);
+        res.json({ ...payload, cached: false });
+    } catch (error) {
+        res.status(500).json({ status: "error", message: error.message });
+    }
+});
+
+// 6. Endpoint: Episode Player & Sumber VIP HD / Icefile
+app.get('/api/anime/episode', async (req, res) => {
+    const episodeUrl = req.query.url;
+    if (!episodeUrl) {
+        return res.status(400).json({
+            status: "error",
+            message: "Parameter URL episode diperlukan (contoh: /api/anime/episode?url=...)"
+        });
+    }
+
+    try {
+        const cacheKey = `episode:${episodeUrl}`;
+        const cached = getCache(cacheKey);
+        if (cached) {
+            return res.json({ ...cached, cached: true });
+        }
+
+        const episodeData = await withPage(async (page) => {
+            await page.goto(episodeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            await page.waitForSelector('#embed_holder iframe, #pembed iframe, .player-embed iframe, #player-frame-wrapper iframe, iframe', {
+                timeout: 12000
+            }).catch(() => {});
+
+            return page.evaluate(() => {
+                const clean = (el) => (el && el.innerText ? el.innerText.replace(/\s+/g, ' ').trim() : '');
+
+                const titleEl = document.querySelector('h1.entry-title, .entry-title, h1');
+                const title = clean(titleEl);
+
+                // Ambil iframe embed utama secara dinamis (mendukung berbagai domain seperti sametv.online, filedon.co, dll.)
+                const iframeEl = document.querySelector(
+                    '#player-frame-wrapper iframe, #pembed iframe, .player-embed iframe, #embed_holder iframe, .player-area iframe, iframe[src*="embed"]'
+                ) || document.querySelector('iframe');
+
+                let embedUrl = '';
+                if (iframeEl) {
+                    embedUrl = (iframeEl.getAttribute('src') || iframeEl.getAttribute('data-src') || '').trim();
+                    if (embedUrl.startsWith('//')) {
+                        embedUrl = `https:${embedUrl}`;
+                    }
+                }
+
+                // Cari link Icefile / VIP HD jika tersedia di halaman episode
+                let icefileUrl = '';
+                const downloads = [];
+
+                document.querySelectorAll('a[href]').forEach(a => {
+                    const href = (a.getAttribute('href') || '').trim();
+                    const label = clean(a);
+                    const row = a.closest('tr, li, .download-eps, .pencenter, div') || a.parentElement;
+                    const rowText = clean(row);
+
+                    if (href.includes('icefile')) {
+                        if (!icefileUrl) {
+                            icefileUrl = href;
+                        }
+                        downloads.push({
+                            provider: 'Icefile',
+                            label: label || rowText || 'VIP HD',
+                            url: href
+                        });
+                    } else if (
+                        (label.toLowerCase().includes('vip hd') || rowText.toLowerCase().includes('vip hd')) &&
+                        href.startsWith('http') &&
+                        !href.includes('samehadaku.')
+                    ) {
+                        downloads.push({
+                            provider: 'VIP HD',
+                            label: label || rowText || 'VIP HD',
+                            url: href
+                        });
+                    }
+                });
+
+                // Navigasi Prev / Next Episode jika tersedia
+                let prevEpisode = '';
+                let nextEpisode = '';
+                document.querySelectorAll('.video-nav a, .naveps a, a[rel="prev"], a[rel="next"]').forEach(a => {
+                    const href = a.href || '';
+                    const text = clean(a).toLowerCase();
+                    if (!href || !href.includes('-episode-')) return;
+                    if (a.getAttribute('rel') === 'prev' || text.includes('prev') || text.includes('sebelum')) {
+                        prevEpisode = href;
+                    } else if (a.getAttribute('rel') === 'next' || text.includes('next') || text.includes('selanjut')) {
+                        nextEpisode = href;
+                    }
+                });
+
+                // Prioritas player: utamakan embed_url di WebView, atau icefile_url jika tersedia
+                const playerUrl = embedUrl || icefileUrl;
+
+                return {
+                    title,
+                    player_url: playerUrl,
+                    embed_url: embedUrl,
+                    icefile_url: icefileUrl,
+                    prev_episode: prevEpisode,
+                    next_episode: nextEpisode,
+                    downloads
+                };
+            });
+        });
+
+        const payload = {
+            status: "success",
+            source_url: episodeUrl,
+            data: episodeData
+        };
+        setCache(cacheKey, payload, EPISODE_CACHE_TTL_MS);
         res.json({ ...payload, cached: false });
     } catch (error) {
         res.status(500).json({ status: "error", message: error.message });
