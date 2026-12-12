@@ -1,9 +1,18 @@
+import express from 'express';
+import cron from 'node-cron';
 import { chromium } from 'playwright';
 import pg from 'pg';
 
 const { Pool } = pg;
+const app = express();
+
+const PORT = process.env.PORT || 8080;
 const URL = 'https://animexin.dev/';
-const PRINT_JSON = process.argv.includes('--json');
+const CRON_SCHEDULE = process.env.CRON_SCHEDULE || '*/30 * * * *';
+
+let isRunning = false;
+let lastRun = null;
+let lastError = null;
 
 async function scrapeHome() {
   const browser = await chromium.launch({ headless: true });
@@ -154,61 +163,122 @@ async function scrapeHome() {
       });
     });
 
-    if (PRINT_JSON) {
-      console.log(JSON.stringify(data, null, 2));
-    }
-    console.log(`Total item valid: ${data.length}`);
-
-    if (!process.env.DATABASE_URL) {
-      console.log('DATABASE_URL belum diset; lewati proses upsert ke Neon DB.');
-      return;
-    }
-
-    const pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
-    });
-
-    const upsertSql = `
-      INSERT INTO home_releases (section, title, episode, rating, url, thumbnail, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, NOW())
-      ON CONFLICT (section, url)
-      DO UPDATE SET
-        title = EXCLUDED.title,
-        episode = COALESCE(EXCLUDED.episode, home_releases.episode),
-        rating = COALESCE(EXCLUDED.rating, home_releases.rating),
-        thumbnail = COALESCE(EXCLUDED.thumbnail, home_releases.thumbnail),
-        updated_at = NOW();
-    `;
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      for (const item of data) {
-        await client.query(upsertSql, [
-          item.section,
-          item.title,
-          item.episode,
-          item.rating,
-          item.url,
-          item.thumbnail,
-        ]);
-      }
-      await client.query('COMMIT');
-      console.log(`Berhasil upsert ${data.length} item ke tabel home_releases.`);
-    } catch (dbErr) {
-      await client.query('ROLLBACK');
-      throw dbErr;
-    } finally {
-      client.release();
-      await pool.end();
-    }
+    return data;
   } finally {
     await browser.close();
   }
 }
 
-scrapeHome().catch((err) => {
-  console.error('Gagal menjalankan scraper:', err);
-  process.exit(1);
+async function upsertToNeon(items) {
+  if (!process.env.DATABASE_URL) {
+    console.log('DATABASE_URL belum diset; lewati proses upsert ke Neon DB.');
+    return { skipped: true, count: items.length };
+  }
+
+  const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+  });
+
+  const upsertSql = `
+    INSERT INTO home_releases (section, title, episode, rating, url, thumbnail, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, NOW())
+    ON CONFLICT (section, url)
+    DO UPDATE SET
+      title = EXCLUDED.title,
+      episode = COALESCE(EXCLUDED.episode, home_releases.episode),
+      rating = COALESCE(EXCLUDED.rating, home_releases.rating),
+      thumbnail = COALESCE(EXCLUDED.thumbnail, home_releases.thumbnail),
+      updated_at = NOW();
+  `;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const item of items) {
+      await client.query(upsertSql, [
+        item.section,
+        item.title,
+        item.episode,
+        item.rating,
+        item.url,
+        item.thumbnail,
+      ]);
+    }
+    await client.query('COMMIT');
+    console.log(`Berhasil upsert ${items.length} item ke tabel home_releases.`);
+    return { skipped: false, count: items.length };
+  } catch (dbErr) {
+    await client.query('ROLLBACK');
+    throw dbErr;
+  } finally {
+    client.release();
+    await pool.end();
+  }
+}
+
+async function runJob(trigger = 'cron') {
+  if (isRunning) {
+    console.log(`Job (${trigger}) dilewati karena proses sebelumnya masih berjalan.`);
+    return { status: 'busy' };
+  }
+
+  isRunning = true;
+  lastError = null;
+  const startedAt = new Date().toISOString();
+
+  try {
+    console.log(`[${startedAt}] Menjalankan scrape (${trigger})...`);
+    const items = await scrapeHome();
+    console.log(`Total item valid: ${items.length}`);
+    const dbResult = await upsertToNeon(items);
+
+    lastRun = {
+      trigger,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      totalItems: items.length,
+      dbResult,
+    };
+
+    return { status: 'ok', ...lastRun };
+  } catch (err) {
+    lastError = {
+      trigger,
+      time: new Date().toISOString(),
+      message: err?.message || String(err),
+    };
+    console.error('Gagal menjalankan job:', err);
+    return { status: 'error', error: lastError };
+  } finally {
+    isRunning = false;
+  }
+}
+
+app.get('/', (_req, res) => {
+  res.json({
+    service: 'anixpapi-scraper',
+    port: Number(PORT),
+    schedule: CRON_SCHEDULE,
+    isRunning,
+    lastRun,
+    lastError,
+  });
+});
+
+app.get('/run', async (_req, res) => {
+  const result = await runJob('manual-http');
+  res.status(result.status === 'error' ? 500 : 200).json(result);
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server berjalan di port ${PORT} | Cron: "${CRON_SCHEDULE}"`);
+
+  // Jalankan sekali saat server start
+  runJob('startup');
+
+  // Jadwalkan otomatis sesuai CRON_SCHEDULE
+  cron.schedule(CRON_SCHEDULE, () => {
+    runJob('cron');
+  });
 });
