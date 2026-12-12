@@ -1,22 +1,16 @@
 {
   "name": "anixpapi",
   "version": "1.0.0",
-  "description": "Anime metadata API using Node.js, Express, and Playwright",
+  "description": "Anime metadata scraper with Express port 8080, cron scheduler, and Neon DB upsert",
+  "type": "module",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
     "express": "^4.19.2",
+    "node-cron": "^3.0.3",
+    "pg": "^8.13.0",
     "playwright": "^1.42.1"
-  },
-  "keywords": [
-    "anime",
-    "api",
-    "scraper",
-    "playwright",
-    "express"
-  ],
-  "author": "",
-  "license": "ISC"
+  }
 }
